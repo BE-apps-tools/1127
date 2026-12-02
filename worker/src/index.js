@@ -150,6 +150,10 @@ export default {
       return postSetTrade(req, env, h);
     } else if (path === "/inventory" && req.method === "POST"){
       return postInventory(req, env, h);
+    } else if (path === "/inventory/part" && req.method === "POST"){
+      return postInventoryPart(req, env, h);
+    } else if (path === "/inventory/commit" && req.method === "POST"){
+      return postInventoryCommit(req, env, h);
     } else if (path === "/admin/verify" && req.method === "POST"){
       return postAdminVerify(req, env, h);
     } else if (path === "/admins" && req.method === "GET"){
@@ -679,6 +683,87 @@ async function postInventory(req, env, h){
     const upR = await fetch(`${api}/git/refs/heads/main`, { method: "PATCH", headers: jh, body: JSON.stringify({ sha: newCommitSha }) });
     if (!upR.ok) return json({ error: "updateref " + upR.status, detail: (await upR.text()).slice(0, 300) }, 502, h);
     return json({ ok: true, commit: newCommitSha, assetCount: b.meta.assetCount || 0, siteCount: b.index.length }, 200, h);
+  } catch (e) {
+    return json({ error: "exception", detail: String(e).slice(0, 300) }, 502, h);
+  }
+}
+
+/**
+ * Chunked publish — the single-request POST /inventory above has to hold the whole
+ * inventory (tens of MB) in Worker memory at once, and Cloudflare kills it (HTTP 503
+ * with no CORS headers, which the browser reports as "Failed to fetch"). The browser
+ * now sends the inventory in small batches instead:
+ *
+ *   POST /inventory/part    { tree?, parent?, allCodes?, meta?, index?, siteData:{code:[...]} }
+ *       Adds one batch of files on top of `tree` (the first call omits it and starts
+ *       from main's current tree) and returns { tree, parent }. `allCodes` (first call
+ *       only) lists every site that should exist, so stale data/sites/*.json is deleted.
+ *   POST /inventory/commit  { tree, parent, sourceVersion, assetCount, siteCount }
+ *       Makes ONE commit from the finished tree and fast-forwards main (never forced:
+ *       if main moved meanwhile the publish is refused instead of overwriting it).
+ *
+ * Each call is small and does a handful of GitHub requests, so it stays well inside
+ * the Worker's memory, CPU and subrequest limits. Nothing reaches main until /commit.
+ */
+async function postInventoryPart(req, env, h){
+  if (!(await checkAdmin(req, env)).ok) return json({ error: "admin only" }, 401, h);
+  let b; try { b = await req.json(); } catch { return json({ error: "bad json" }, 400, h); }
+  if (!b || typeof b !== "object" || !b.siteData || typeof b.siteData !== "object") return json({ error: "bad bundle" }, 400, h);
+  const codes = Object.keys(b.siteData);
+  for (const c of codes){
+    if (!CODE_RE.test(c)) return json({ error: "bad site code: " + c }, 400, h);
+    if (!Array.isArray(b.siteData[c])) return json({ error: "site not array: " + c }, 400, h);
+  }
+  const api = `https://api.github.com/repos/${env.GH_REPO}`;
+  const gh = ghHeaders(env);
+  const jh = { ...gh, "Content-Type": "application/json" };
+  try {
+    let tree = b.tree, parent = b.parent;
+    const entries = [];
+    if (!tree){
+      const refR = await fetch(`${api}/git/ref/heads/main`, { headers: gh });
+      if (!refR.ok) return json({ error: "ref " + refR.status, detail: (await refR.text()).slice(0, 300) }, 502, h);
+      parent = (await refR.json()).object.sha;
+      const cR = await fetch(`${api}/git/commits/${parent}`, { headers: gh });
+      if (!cR.ok) return json({ error: "commit " + cR.status }, 502, h);
+      tree = (await cR.json()).tree.sha;
+      if (Array.isArray(b.allCodes)){
+        const tR = await fetch(`${api}/git/trees/${tree}?recursive=1`, { headers: gh });
+        if (!tR.ok) return json({ error: "tree " + tR.status }, 502, h);
+        const keep = new Set(b.allCodes.filter(c => CODE_RE.test(c)).map(c => `data/sites/${c}.json`));
+        for (const t of ((await tR.json()).tree || [])){
+          if (t.type === "blob" && t.path.startsWith("data/sites/") && t.path.endsWith(".json") && !keep.has(t.path)){
+            entries.push({ path: t.path, mode: "100644", type: "blob", sha: null });
+          }
+        }
+      }
+    }
+    if (!parent || !/^[0-9a-f]{40}$/.test(tree) || !/^[0-9a-f]{40}$/.test(parent)) return json({ error: "bad tree/parent" }, 400, h);
+    if (b.meta)  entries.push({ path: "data/meta.json",  mode: "100644", type: "blob", content: JSON.stringify(b.meta) });
+    if (b.index) entries.push({ path: "data/sites.json", mode: "100644", type: "blob", content: JSON.stringify(b.index) });
+    for (const c of codes) entries.push({ path: `data/sites/${c}.json`, mode: "100644", type: "blob", content: JSON.stringify(b.siteData[c]) });
+    if (!entries.length) return json({ ok: true, tree, parent }, 200, h);
+    const ntR = await fetch(`${api}/git/trees`, { method: "POST", headers: jh, body: JSON.stringify({ base_tree: tree, tree: entries }) });
+    if (!ntR.ok) return json({ error: "newtree " + ntR.status, detail: (await ntR.text()).slice(0, 300) }, 502, h);
+    return json({ ok: true, tree: (await ntR.json()).sha, parent }, 200, h);
+  } catch (e) {
+    return json({ error: "exception", detail: String(e).slice(0, 300) }, 502, h);
+  }
+}
+async function postInventoryCommit(req, env, h){
+  if (!(await checkAdmin(req, env)).ok) return json({ error: "admin only" }, 401, h);
+  let b; try { b = await req.json(); } catch { return json({ error: "bad json" }, 400, h); }
+  if (!b || !/^[0-9a-f]{40}$/.test(b.tree || "") || !/^[0-9a-f]{40}$/.test(b.parent || "")) return json({ error: "bad tree/parent" }, 400, h);
+  const api = `https://api.github.com/repos/${env.GH_REPO}`;
+  const jh = { ...ghHeaders(env), "Content-Type": "application/json" };
+  try {
+    const msg = `Update inventory data — ${String(b.sourceVersion || "upload").slice(0, 80)} (${Number(b.assetCount) || 0} assets, ${Number(b.siteCount) || 0} sites) [portal]`;
+    const coR = await fetch(`${api}/git/commits`, { method: "POST", headers: jh, body: JSON.stringify({ message: msg, tree: b.tree, parents: [b.parent] }) });
+    if (!coR.ok) return json({ error: "mkcommit " + coR.status, detail: (await coR.text()).slice(0, 300) }, 502, h);
+    const commit = (await coR.json()).sha;
+    const upR = await fetch(`${api}/git/refs/heads/main`, { method: "PATCH", headers: jh, body: JSON.stringify({ sha: commit }) });   // no force: refuses if main moved
+    if (!upR.ok) return json({ error: "updateref " + upR.status + " (main changed during the import? run it again)", detail: (await upR.text()).slice(0, 300) }, 502, h);
+    return json({ ok: true, commit }, 200, h);
   } catch (e) {
     return json({ error: "exception", detail: String(e).slice(0, 300) }, 502, h);
   }

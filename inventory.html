@@ -1139,10 +1139,30 @@ async function publishInventory(){
   const inv=STATE.pendingInventory; if(!inv) return;
   $("#emPublish").disabled=true; toast("Publishing…");
   try{
-    const r=await fetch(wbase()+"/inventory",{method:"POST",
-      headers:{"Content-Type":"application/json","x-admin-key":adminKey()}, body:JSON.stringify(inv)});
-    const d=await r.json().catch(()=>({}));
-    if(!r.ok){ toast("Publish failed: "+(d.error||("HTTP "+r.status))); $("#emPublish").disabled=false; return; }
+    /* Send in small batches (~3 MB each) and commit once at the end. One giant request
+     * made the Worker exceed its resource limits (503, no CORS header -> "Failed to fetch"). */
+    const post=async(path,body)=>{
+      const r=await fetch(wbase()+path,{method:"POST",headers:{"Content-Type":"application/json","x-admin-key":adminKey()},body:JSON.stringify(body)});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok) throw new Error(d.error||("HTTP "+r.status)+(r.status===404?" — deploy the updated Worker (see worker/SETUP.md §5)":""));
+      return d;
+    };
+    const codes=Object.keys(inv.siteData), BATCH_BYTES=3e6;
+    const batches=[]; let cur={}, curBytes=0, curN=0;
+    for(const c of codes){
+      const sz=JSON.stringify(inv.siteData[c]).length;
+      if(curN && curBytes+sz>BATCH_BYTES){ batches.push(cur); cur={}; curBytes=0; curN=0; }
+      cur[c]=inv.siteData[c]; curBytes+=sz; curN++;
+    }
+    if(curN) batches.push(cur);
+    let tree=null, parent=null;
+    for(let i=0;i<batches.length;i++){
+      toast("Publishing… "+(i+1)+" of "+batches.length);
+      const body={siteData:batches[i]};
+      if(i===0){ body.allCodes=codes; body.meta=inv.meta; body.index=inv.index; } else { body.tree=tree; body.parent=parent; }
+      const d=await post("/inventory/part",body); tree=d.tree; parent=d.parent;
+    }
+    await post("/inventory/commit",{tree,parent,sourceVersion:inv.meta.sourceVersion,assetCount:inv.meta.assetCount,siteCount:inv.index.length});
     toast("Published "+inv.meta.assetCount+" assets — live in ~1–2 min");
     banner("info","Inventory published ("+inv.meta.assetCount+" assets, "+inv.index.length+" sites). GitHub Pages rebuilds in ~1–2 minutes; refresh then.");
     STATE.pendingInventory=null; PEND.em=null; PEND.plates=null; $("#emFile").value=""; $("#lpFile").value=""; renderEmPreview(); $("#importPanel").style.display="none";
