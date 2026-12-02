@@ -70,6 +70,8 @@ Worker). This adds the **`POST /inventory`** route, which **writes files to the 
    xlsx, confirm the preview counts, **Publish**. `main` gets a
    `Update inventory data … [portal]` commit and the site refreshes in ~1–2 min.
 
+The portal publishes in small batches via `POST /inventory/part` + `POST /inventory/commit` (one single commit at the end), because the one-shot `/inventory` hits Cloudflare's resource limits on a full inventory (503 / "Failed to fetch"). **Redeploy the Worker** after pulling this change.
+
 `/inventory` commits `data/meta.json`, `data/sites.json`, and `data/sites/<code>.json`
 in a single atomic commit (GitHub Git Data API), deleting per-site files no longer
 present — the same result as the `build-data` Action.
